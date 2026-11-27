@@ -1,4 +1,8 @@
-# RomM On-Demand
+<p align="center">
+  <img src="assets/icons/logo.svg" alt="RomM On-Demand logo" width="192">
+</p>
+
+<h1 align="center">RomM On-Demand</h1>
 
 RomM On-Demand is a C++17 library for accessing ROMs hosted on a RomM server through on-demand streaming and RAM caching. Designed for integration into emulators, frontends and standalone applications, it provides catalog synchronization, random-access file reads and progressive downloading through a C-compatible API.
 
@@ -180,6 +184,14 @@ Use a private application state directory. Do not distribute existing catalogs, 
 ## AI-assisted development
 
 AI tools were used to accelerate development, assist with implementation, and support debugging, testing and documentation. Development decisions, platform validation and release approval remain the responsibility of the project maintainer.
+
+## Branding and acknowledgements
+
+RomM On-Demand is an independent, unofficial project designed to integrate with [RomM](https://romm.app/). It is not an official RomM application and is not affiliated with or endorsed by the RomM project.
+
+The original RomM logo was created by the [RomM project](https://github.com/rommapp/romm) and is incorporated into the RomM On-Demand logo with permission.
+
+All rights to the original RomM name and artwork remain with their respective owners. Their use is separate from the MIT license covering the RomM On-Demand software.
 
 ## License
 
