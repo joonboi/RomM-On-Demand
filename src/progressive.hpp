@@ -1,0 +1,227 @@
+#pragma once
+#include <algorithm>
+#include "streaming.hpp"
+#include <deque>
+#include <thread>
+#include <memory>
+namespace romm {
+// Fixed worker pool; each worker claims one block at a time.
+class ProgressiveDownloader {
+    struct Job {
+        BlockCache::Json file;
+        std::atomic_bool stop{false};
+        std::deque<uint64_t> queue;
+        std::set<uint64_t> inflight;
+        bool rolling = false, finishing = false;
+    };
+    BlockCache& cache_;
+    std::mutex mutex_;
+    std::condition_variable cv_;
+    std::map<uint64_t, std::shared_ptr<Job>> jobs_;
+    std::map<uint64_t, std::pair<BlockCache::Json, uint64_t>> restart_;
+    std::vector<std::thread> workers_;
+    bool closed_ = false;
+    size_t buffer_, window_;
+    uint64_t cursor_ = 0;
+    bool have_cursor_ = false;
+    void start_locked(const BlockCache::Json& f, uint64_t last) {
+        auto id = f.at("file_id").get<uint64_t>();
+        auto size = f.at("size_bytes").get<uint64_t>();
+        if (closed_ || !size)
+            return;
+        auto old = jobs_.find(id);
+        if (old != jobs_.end()) {
+            if (old->second->stop)
+                restart_[id] = {f, last};
+            return;
+        }
+        auto j = std::make_shared<Job>();
+        j->file = f;
+        j->rolling = size > cache_.max_size;
+        auto total = 1 + (size - 1) / cache_.block_size;
+        if (j->rolling)
+            fill(*j, last);
+        else {
+            auto n = std::min<uint64_t>(buffer_, total);
+            auto tail = std::max(n, total - n);
+            for (uint64_t b = 0; b < n; ++b)
+                j->queue.push_back(b);
+            for (uint64_t b = tail; b < total; ++b)
+                j->queue.push_back(b);
+            for (uint64_t b = n; b < tail; ++b)
+                j->queue.push_back(b);
+        }
+        if (!j->queue.empty())
+            jobs_[id] = j;
+        cv_.notify_all();
+    }
+    void fill(Job& j, uint64_t last) {
+        j.queue.clear();
+        auto id = j.file.at("file_id").get<uint64_t>();
+        auto total = 1 + (j.file.at("size_bytes").get<uint64_t>() - 1) / cache_.block_size;
+        if (last >= total - 1)
+            return;
+        auto count = std::min<uint64_t>(window_, total - last - 1);
+        for (uint64_t i = 0; i < count; ++i) {
+            auto b = last + 1 + i;
+            if (!j.inflight.count(b) && !cache_.contains({id, b}))
+                j.queue.push_back(b);
+        }
+    }
+    void worker() {
+        for (;;) {
+            std::shared_ptr<Job> j;
+            uint64_t id = 0, b = 0;
+            {
+                std::unique_lock<std::mutex> lock(mutex_);
+                cv_.wait(lock, [&] {
+                    if (closed_)
+                        return true;
+                    for (auto& p : jobs_)
+                        if (!p.second->stop && !p.second->queue.empty())
+                            return true;
+                    return false;
+                });
+                if (closed_)
+                    return;
+                auto pick = [&](auto first, auto end) {
+                    for (auto i = first; i != end; ++i)
+                        if (!i->second->stop && !i->second->queue.empty())
+                            return i;
+                    return jobs_.end();
+                };
+                auto i =
+                    pick(have_cursor_ ? jobs_.upper_bound(cursor_) : jobs_.begin(), jobs_.end());
+                if (i == jobs_.end())
+                    i = pick(jobs_.begin(), jobs_.end());
+                if (i == jobs_.end())
+                    continue;
+                id = i->first;
+                cursor_ = id;
+                have_cursor_ = true;
+                j = i->second;
+                b = j->queue.front();
+                j->queue.pop_front();
+                j->inflight.insert(b);
+            }
+            try {
+                cache_.fetch(j->file, b, true, &j->stop);
+            } catch (...) {
+                j->stop = true;
+            }
+            bool verify = false;
+            {
+                std::lock_guard<std::mutex> lock(mutex_);
+                j->inflight.erase(b);
+                if (j->stop)
+                    j->queue.clear();
+                if (j->inflight.empty() && j->queue.empty() && !j->finishing) {
+                    j->finishing = true;
+                    verify = !j->rolling && !j->stop;
+                } else
+                    continue;
+            }
+            if (verify) {
+                try {
+                    cache_.verify(j->file);
+                } catch (...) {
+                    j->stop = true;
+                }
+            }
+            {
+                std::lock_guard<std::mutex> lock(mutex_);
+                if (j->stop)
+                    j->queue.clear();
+                if (!j->queue.empty() || !j->inflight.empty()) {
+                    j->finishing = false;
+                    cv_.notify_all();
+                    continue;
+                }
+                jobs_.erase(id);
+                auto r = restart_.find(id);
+                if (r != restart_.end()) {
+                    auto next = std::move(r->second);
+                    restart_.erase(r);
+                    start_locked(next.first, next.second);
+                }
+            }
+        }
+    }
+
+  public:
+    explicit ProgressiveDownloader(BlockCache& cache, size_t buffer = 8, unsigned workers = 2,
+                          bool ahead = true, size_t maximum = 64, double fraction = .25)
+        : cache_(cache), buffer_(buffer), window_(0) {
+        if (!workers || !maximum || !(fraction > 0 && fraction <= 1))
+            throw std::invalid_argument("Invalid progressive settings");
+        auto capacity = cache.max_size / cache.block_size;
+        if (ahead)
+            window_ = std::min({maximum, capacity - 1, static_cast<size_t>(capacity * fraction)});
+        try {
+            for (unsigned i = 0; i < workers; ++i)
+                workers_.emplace_back([this] { worker(); });
+        } catch (...) {
+            shutdown();
+            throw;
+        }
+    }
+    ~ProgressiveDownloader() {
+        shutdown();
+    }
+    void start(const BlockCache::Json& f, uint64_t last = 0) {
+        std::lock_guard<std::mutex> lock(mutex_);
+        start_locked(f, last);
+    }
+    void notify_read(const BlockCache::Json& f, uint64_t offset, size_t size) {
+        auto total = f.at("size_bytes").get<uint64_t>();
+        if (!size || offset >= total || total <= cache_.max_size || !window_)
+            return;
+        auto last = (offset + std::min<uint64_t>(size, total - offset) - 1) / cache_.block_size;
+        auto id = f.at("file_id").get<uint64_t>();
+        std::lock_guard<std::mutex> lock(mutex_);
+        if (closed_)
+            return;
+        auto i = jobs_.find(id);
+        if (i == jobs_.end())
+            start_locked(f, last);
+        else if (i->second->stop) {
+            if (restart_.count(id))
+                restart_[id] = {f, last};
+        } else {
+            fill(*i->second, last);
+            cv_.notify_all();
+        }
+    }
+    void stop(uint64_t id) {
+        std::lock_guard<std::mutex> lock(mutex_);
+        restart_.erase(id);
+        auto i = jobs_.find(id);
+        if (i != jobs_.end()) {
+            i->second->stop = true;
+            i->second->queue.clear();
+            if (i->second->inflight.empty() && !i->second->finishing)
+                jobs_.erase(i);
+        }
+        cv_.notify_all();
+    }
+    bool idle() {
+        std::lock_guard<std::mutex> lock(mutex_);
+        return jobs_.empty() && restart_.empty();
+    }
+    void shutdown() {
+        {
+            std::lock_guard<std::mutex> lock(mutex_);
+            closed_ = true;
+            restart_.clear();
+            for (auto& p : jobs_)
+                p.second->stop = true;
+            cv_.notify_all();
+        }
+        for (auto& t : workers_)
+            if (t.joinable())
+                t.join();
+        std::lock_guard<std::mutex> lock(mutex_);
+        jobs_.clear();
+    }
+};
+} // namespace romm

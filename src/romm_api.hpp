@@ -1,0 +1,62 @@
+#ifndef ROMM_NATIVE_API_HPP
+#define ROMM_NATIVE_API_HPP
+
+#include "http.hpp"
+
+#include <cstdint>
+#include <atomic>
+#include <functional>
+#include <nlohmann/json.hpp>
+
+namespace romm {
+
+class RomMApi {
+  public:
+    using Json = nlohmann::json;
+
+    using Transport = std::function<HttpResponse(
+        const std::string&, const std::map<std::string, std::string>&, const HttpOptions&)>;
+
+    RomMApi(std::string server, std::string username, const std::string& password,
+            Transport transport = {}, bool allow_http = false);
+
+    void authenticate() const;
+    void cancel() noexcept {
+        cancelled_.store(true);
+    }
+    bool cancelled() const noexcept {
+        return cancelled_.load();
+    }
+
+    Json get_platforms() const;
+
+    Json get_rom(std::uint64_t rom_id) const;
+
+    Json get_roms(std::uint64_t limit = 100, std::uint64_t offset = 0) const;
+
+    void for_each_rom(const std::function<void(const Json&)>& callback,
+                      std::uint64_t page_size = 100) const;
+
+    std::string content_url(std::uint64_t file_id, const std::string& filename) const;
+
+    HttpResponse content_range(std::uint64_t file_id, const std::string& filename,
+                               const std::map<std::string, std::string>& headers,
+                               HttpOptions options) const;
+
+    const std::string& server() const noexcept;
+    const std::string& username() const noexcept;
+
+  private:
+    Json get_json(const std::string& endpoint) const;
+
+    std::string server_;
+    std::string username_;
+    HttpClient http_;
+    Transport transport_;
+    bool allow_http_{false};
+    std::atomic_bool cancelled_{false};
+};
+
+} // namespace romm
+
+#endif

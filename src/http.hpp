@@ -1,0 +1,70 @@
+#ifndef ROMM_HTTP_HPP
+#define ROMM_HTTP_HPP
+
+#include <cstddef>
+#include <functional>
+#include <map>
+#include <memory>
+#include <stdexcept>
+#include <string>
+#include <vector>
+
+namespace romm {
+
+struct HttpResponse {
+    long status = 0;
+    std::map<std::string, std::string> headers;
+    std::vector<unsigned char> body;
+};
+
+struct HttpOptions {
+    long connect_timeout_ms = 10000;
+    long transfer_timeout_ms = 60000;
+    std::size_t maximum_response_bytes = 32 * 1024 * 1024;
+    bool allow_http = false;
+    std::function<bool()> cancelled;
+};
+
+class HttpError : public std::runtime_error {
+  public:
+    using std::runtime_error::runtime_error;
+};
+
+class HttpCancelled : public HttpError {
+  public:
+    using HttpError::HttpError;
+};
+
+class AuthenticationError : public HttpError {
+  public:
+    using HttpError::HttpError;
+};
+class HttpProtocolError : public HttpError {
+  public:
+    using HttpError::HttpError;
+};
+
+class HttpClient {
+  public:
+    HttpClient(std::string username, std::string password);
+    ~HttpClient();
+
+    HttpClient(const HttpClient&) = delete;
+    HttpClient& operator=(const HttpClient&) = delete;
+
+    HttpResponse get(const std::string& url, const std::map<std::string, std::string>& headers = {},
+                     const HttpOptions& options = {}) const;
+
+    static std::string encode_path_segment(const std::string& value);
+
+  private:
+    std::string username_;
+    std::string password_;
+
+    struct State;
+    std::unique_ptr<State> state_;
+};
+
+} // namespace romm
+
+#endif

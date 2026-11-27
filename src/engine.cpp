@@ -1,0 +1,520 @@
+#include "romm/romm.h"
+#include "virtual_library.hpp"
+#include "catalog_sync.hpp"
+#include "connection.hpp"
+#include "settings.hpp"
+#include <cstring>
+#include <shared_mutex>
+#include <limits>
+using namespace romm;
+struct romm_engine {
+    std::filesystem::path root;
+    Settings settings;
+    Catalog::Platforms platforms;
+    ConnectionManager connection;
+    std::optional<ConnectionProfile> session_profile;
+    std::shared_mutex gate;
+    std::mutex refresh_gate;
+    std::mutex lifecycle_gate;
+    std::atomic_bool disconnecting{false};
+    std::filesystem::path catalog_path;
+    std::filesystem::path staged_path;
+    std::unique_ptr<RomMApi> api;
+    std::unique_ptr<RequestScheduler> scheduler;
+    std::unique_ptr<BlockCache> cache;
+    std::unique_ptr<ProgressiveDownloader> downloader;
+    std::unique_ptr<VirtualLibrary> library;
+    explicit romm_engine(std::filesystem::path p)
+        : root(std::move(p)), settings(SettingsStore(root / "config.json").load()),
+          connection(root / "security") {}
+    ~romm_engine() {
+        if (scheduler)
+            scheduler->shutdown();
+        if (!staged_path.empty()) {
+            std::error_code ec;
+            std::filesystem::remove_all(staged_path, ec);
+        }
+    }
+};
+namespace {
+struct StateError {};
+struct ProtocolError {};
+template <class F> romm_result_t protect(F f) noexcept {
+    try {
+        f();
+        return ROMM_OK;
+    } catch (const StateError&) {
+        return ROMM_ERROR_INVALID_STATE;
+    } catch (const ProtocolError&) {
+        return ROMM_ERROR_PROTOCOL;
+    } catch (const InvalidHandle&) {
+        return ROMM_ERROR_INVALID_HANDLE;
+    } catch (const StreamError& e) {
+        switch (e.code) {
+        case StreamCode::network:
+            return ROMM_ERROR_NETWORK;
+        case StreamCode::authentication:
+            return ROMM_ERROR_AUTHENTICATION;
+        case StreamCode::unavailable:
+            return ROMM_ERROR_CONTENT_UNAVAILABLE;
+        case StreamCode::changed:
+            return ROMM_ERROR_REMOTE_CHANGED;
+        case StreamCode::integrity:
+            return ROMM_ERROR_INTEGRITY;
+        case StreamCode::cancelled:
+            return ROMM_ERROR_CANCELLED;
+        case StreamCode::protocol:
+            return ROMM_ERROR_PROTOCOL;
+        }
+    } catch (const HttpCancelled&) {
+        return ROMM_ERROR_CANCELLED;
+    } catch (const AuthenticationError&) {
+        return ROMM_ERROR_AUTHENTICATION;
+    } catch (const HttpProtocolError&) {
+        return ROMM_ERROR_PROTOCOL;
+    } catch (const HttpError&) {
+        return ROMM_ERROR_NETWORK;
+    } catch (const std::invalid_argument&) {
+        return ROMM_ERROR_INVALID_ARGUMENT;
+    } catch (const std::out_of_range&) {
+        return ROMM_ERROR_NOT_FOUND;
+    } catch (const std::filesystem::filesystem_error&) {
+        return ROMM_ERROR_STORAGE;
+    } catch (const nlohmann::json::exception&) {
+        return ROMM_ERROR_INVALID_ARGUMENT;
+    } catch (...) {
+        return ROMM_ERROR_INTERNAL;
+    }
+    return ROMM_ERROR_INTERNAL;
+}
+size_t mib(const Settings& s, const char* k) {
+    auto n = s.at(k).get<uint64_t>();
+    if (n > std::numeric_limits<size_t>::max() / 1048576)
+        throw std::invalid_argument("Cache size overflow");
+    return static_cast<size_t>(n) * 1048576;
+}
+long milliseconds(double s) {
+    const double ms = s * 1000.0;
+    if (!(ms >= 0.0 && ms < static_cast<double>(std::numeric_limits<long>::max())))
+        throw std::invalid_argument("Timeout overflow");
+    return std::max(1L, static_cast<long>(ms));
+}
+void require_connected(romm_engine_t* e) {
+    if (e->disconnecting.load())
+        throw HttpCancelled("Engine disconnecting");
+    if (!e->library)
+        throw StateError{};
+}
+} // namespace
+extern "C" {
+
+ROMM_API romm_result_t romm_engine_configure_session(romm_engine_t* e, const char* server,
+                                                     const char* user, const char* password,
+                                                     int allow_http) {
+    if (!e || !server || !user || !password)
+        return ROMM_ERROR_INVALID_ARGUMENT;
+    return protect([&] {
+        std::lock_guard<std::mutex> lifecycle(e->lifecycle_gate);
+        std::unique_lock<std::shared_mutex> lock(e->gate);
+        if (e->library)
+            throw StateError{};
+        const auto resolved = resolve_protocol(server);
+        const bool approved = allow_http && resolved.status == ProtocolStatus::HttpApprovalRequired;
+        if (resolved.status != ProtocolStatus::HttpsAvailable && !approved)
+            throw ProtocolError{};
+        RomMApi candidate(resolved.server, user, password, {}, approved);
+        candidate.authenticate();
+        e->session_profile =
+            ConnectionProfile{candidate.server(), candidate.username(), password, approved};
+    });
+}
+
+romm_result_t romm_engine_probe_protocol(const char* server, romm_protocol_status_t* status) {
+    if (!server || !*server || !status)
+        return ROMM_ERROR_INVALID_ARGUMENT;
+
+    *status = ROMM_PROTOCOL_UNAVAILABLE;
+
+    return protect([&] {
+        const auto result = resolve_protocol(server);
+
+        switch (result.status) {
+        case ProtocolStatus::HttpsAvailable:
+            *status = ROMM_PROTOCOL_HTTPS_AVAILABLE;
+            break;
+
+        case ProtocolStatus::HttpApprovalRequired:
+            *status = ROMM_PROTOCOL_HTTP_APPROVAL_REQUIRED;
+            break;
+
+        case ProtocolStatus::CertificateFailure:
+            *status = ROMM_PROTOCOL_CERTIFICATE_FAILURE;
+            break;
+
+        case ProtocolStatus::Unavailable:
+            *status = ROMM_PROTOCOL_UNAVAILABLE;
+            break;
+        }
+    });
+}
+
+romm_result_t romm_engine_get_settings(romm_engine_t* e, char* buffer, size_t capacity,
+                                       size_t* required) {
+    if (!e || !required || (!buffer && capacity))
+        return ROMM_ERROR_INVALID_ARGUMENT;
+
+    *required = 0;
+    bool small = false;
+
+    const auto result = protect([&] {
+        std::shared_lock<std::shared_mutex> lock(e->gate);
+
+        const auto json = e->settings.dump();
+        *required = json.size() + 1;
+
+        if (!buffer || capacity < *required) {
+            small = true;
+            return;
+        }
+
+        std::memcpy(buffer, json.c_str(), *required);
+    });
+
+    return result == ROMM_OK && small ? ROMM_ERROR_BUFFER_TOO_SMALL : result;
+}
+
+romm_result_t romm_engine_set_settings(romm_engine_t* e, const char* settings_json) {
+    if (!e || !settings_json)
+        return ROMM_ERROR_INVALID_ARGUMENT;
+
+    return protect([&] {
+        std::lock_guard<std::mutex> lifecycle(e->lifecycle_gate);
+        std::unique_lock<std::shared_mutex> lock(e->gate);
+
+        if (e->library)
+            throw StateError{};
+
+        const auto updates = Settings::parse(settings_json);
+
+        if (!updates.is_object())
+            throw std::invalid_argument("Settings object required");
+
+        auto candidate = e->settings;
+        candidate.update(updates, true);
+        candidate = normalize_settings(candidate);
+
+        e->settings = SettingsStore(e->root / "config.json").save(candidate);
+    });
+}
+
+romm_result_t romm_engine_reset_settings(romm_engine_t* e) {
+    if (!e)
+        return ROMM_ERROR_INVALID_ARGUMENT;
+
+    return protect([&] {
+        std::lock_guard<std::mutex> lifecycle(e->lifecycle_gate);
+        std::unique_lock<std::shared_mutex> lock(e->gate);
+
+        if (e->library)
+            throw StateError{};
+
+        e->settings = SettingsStore(e->root / "config.json").save(default_settings());
+    });
+}
+
+romm_result_t romm_engine_create(const char* directory, const char* platforms_json,
+                                 romm_engine_t** out) {
+    if (!directory || !*directory || !out)
+        return ROMM_ERROR_INVALID_ARGUMENT;
+    *out = nullptr;
+    return protect([&] {
+        auto e = std::make_unique<romm_engine>(std::filesystem::u8path(directory));
+        if (platforms_json) {
+            auto p = Settings::parse(platforms_json);
+            if (!p.is_array())
+                throw std::invalid_argument("Platform array required");
+            e->platforms.emplace();
+            for (auto& v : p)
+                e->platforms->insert(v.get<std::string>());
+        }
+        *out = e.release();
+    });
+}
+void romm_engine_destroy(romm_engine_t* e) {
+    delete e;
+}
+romm_result_t romm_engine_configure(romm_engine_t* e, const char* server, const char* user,
+                                    const char* password, int allow_http) {
+    if (!e || !server || !user || !password)
+        return ROMM_ERROR_INVALID_ARGUMENT;
+    return protect([&] {
+        std::lock_guard<std::mutex> lifecycle(e->lifecycle_gate);
+        std::unique_lock<std::shared_mutex> lock(e->gate);
+        if (e->library)
+            throw StateError{};
+        auto r = e->connection.configure({server, user, password, allow_http != 0});
+        if (r.status != ProtocolStatus::HttpsAvailable &&
+            !(allow_http && r.status == ProtocolStatus::HttpApprovalRequired))
+            throw ProtocolError{};
+        e->session_profile.reset();
+    });
+}
+romm_result_t romm_engine_has_connection(romm_engine_t* e, int* out) {
+    if (!e || !out)
+        return ROMM_ERROR_INVALID_ARGUMENT;
+    return protect([&] {
+        std::shared_lock<std::shared_mutex> lock(e->gate);
+        *out = e->session_profile.has_value() || e->connection.has_saved_connection();
+    });
+}
+romm_result_t romm_engine_forget_connection(romm_engine_t* e) {
+    if (!e)
+        return ROMM_ERROR_INVALID_ARGUMENT;
+    return protect([&] {
+        std::lock_guard<std::mutex> lifecycle(e->lifecycle_gate);
+        std::unique_lock<std::shared_mutex> lock(e->gate);
+        if (e->library)
+            throw StateError{};
+        e->connection.forget();
+        e->session_profile.reset();
+    });
+}
+romm_result_t romm_engine_connect(romm_engine_t* e, int synchronize) {
+    if (!e)
+        return ROMM_ERROR_INVALID_ARGUMENT;
+    return protect([&] {
+        std::lock_guard<std::mutex> lifecycle(e->lifecycle_gate);
+        std::unique_lock<std::shared_mutex> lock(e->gate);
+        if (e->library)
+            throw StateError{};
+        if (!e->session_profile && !e->connection.has_saved_connection())
+            throw StateError{};
+        auto api = e->session_profile ? std::make_unique<RomMApi>(e->session_profile->server,
+                                                                  e->session_profile->username,
+                                                                  e->session_profile->password,
+                                                                  RomMApi::Transport{},
+                                                                  e->session_profile->allow_http)
+                                      : e->connection.connect();
+        if (e->session_profile)
+            api->authenticate();
+        std::filesystem::create_directories(e->root);
+        e->catalog_path = e->root / ("catalog-" + catalog_identity(*api) + ".db");
+        Catalog catalog(e->catalog_path);
+        catalog.initialize();
+        if (synchronize || !catalog.get_info("last_sync"))
+            synchronize_catalog(catalog, *api, e->settings["catalog"]["page_size"].get<uint64_t>());
+        if (catalog.get_info("identity") != std::optional<std::string>(catalog_identity(*api)))
+            throw StateError{};
+        auto& s = e->settings.at("cache");
+        auto workers = s.at("background_workers").get<unsigned>();
+        auto scheduler =
+            std::make_unique<RequestScheduler>(s.at("foreground_slots").get<unsigned>(), workers);
+        HttpOptions options;
+        options.connect_timeout_ms = milliseconds(s["timeout"][0].get<double>());
+        options.transfer_timeout_ms = milliseconds(s["timeout"][1].get<double>());
+        auto cache = std::make_unique<BlockCache>(
+            *api, *scheduler, mib(s, "block_size_mib"), mib(s, "max_size_mib"),
+            s["retry_attempts"].get<unsigned>(), s["retry_delay"].get<double>(), options);
+        auto& a = s["read_ahead"];
+        auto downloader = std::make_unique<ProgressiveDownloader>(
+            *cache, s["initial_buffer_blocks"].get<size_t>(), workers, a["enabled"].get<bool>(),
+            a["maximum_blocks"].get<size_t>(), a["maximum_cache_fraction"].get<double>());
+        auto library = std::make_unique<VirtualLibrary>(catalog, *cache, *downloader,
+                                                        s["progressive"], e->platforms);
+        e->api = std::move(api);
+        e->scheduler = std::move(scheduler);
+        e->cache = std::move(cache);
+        e->downloader = std::move(downloader);
+        e->library = std::move(library);
+    });
+}
+romm_result_t romm_engine_disconnect(romm_engine_t* e) {
+    if (!e)
+        return ROMM_ERROR_INVALID_ARGUMENT;
+    return protect([&] {
+        std::lock_guard<std::mutex> lifecycle(e->lifecycle_gate);
+        e->disconnecting.store(true);
+
+        struct Reset {
+            std::atomic_bool& flag;
+            ~Reset() {
+                flag.store(false);
+            }
+        } reset{e->disconnecting};
+
+        {
+            std::shared_lock<std::shared_mutex> lock(e->gate);
+            if (e->api)
+                e->api->cancel();
+            if (e->scheduler)
+                e->scheduler->shutdown();
+        }
+
+        std::lock_guard<std::mutex> refresh(e->refresh_gate);
+        std::unique_lock<std::shared_mutex> lock(e->gate);
+        if (!e->library)
+            return;
+        if (!e->staged_path.empty()) {
+            std::filesystem::remove_all(e->staged_path);
+            e->staged_path.clear();
+        }
+        e->scheduler->shutdown();
+        e->library->shutdown();
+        e->library.reset();
+        e->downloader.reset();
+        e->cache.reset();
+        e->scheduler.reset();
+        e->api.reset();
+    });
+}
+romm_result_t romm_engine_refresh_catalog(romm_engine_t* e, int reuse_staged, int* published) {
+    if (!e || !published)
+        return ROMM_ERROR_INVALID_ARGUMENT;
+    *published = 0;
+    return protect([&] {
+        std::lock_guard<std::mutex> refresh(e->refresh_gate);
+        std::shared_lock<std::shared_mutex> read_lock(e->gate);
+        require_connected(e);
+        if (!reuse_staged && !e->staged_path.empty()) {
+            std::filesystem::remove_all(e->staged_path);
+            e->staged_path.clear();
+        }
+        if (e->staged_path.empty()) {
+            auto base = e->root / ("refresh-" + catalog_identity(*e->api));
+            // Claim a unique staging directory without overwriting another process.
+            for (unsigned i = 0;; ++i) {
+                auto candidate = base;
+                candidate += std::to_string(i);
+                if (std::filesystem::create_directory(candidate)) {
+                    e->staged_path = candidate;
+                    break;
+                }
+                if (i == 10000)
+                    throw std::runtime_error("Cannot allocate staging directory");
+            }
+            try {
+                Catalog staged(e->staged_path / "catalog.db");
+                staged.initialize();
+                synchronize_catalog(staged, *e->api,
+                                    e->settings["catalog"]["page_size"].get<uint64_t>());
+            } catch (...) {
+                std::error_code ec;
+                std::filesystem::remove_all(e->staged_path, ec);
+                e->staged_path.clear();
+                throw;
+            }
+        }
+        read_lock.unlock();
+        std::unique_lock<std::shared_mutex> write_lock(e->gate, std::try_to_lock);
+        if (!write_lock.owns_lock())
+            return;
+        require_connected(e);
+        if (e->staged_path.empty())
+            return;
+        std::unique_ptr<VirtualLibrary> candidate;
+        {
+            Catalog staged(e->staged_path / "catalog.db");
+            candidate =
+                std::make_unique<VirtualLibrary>(staged, *e->cache, *e->downloader,
+                                                 e->settings["cache"]["progressive"], e->platforms);
+        }
+        bool same = candidate->list_files() == e->library->list_files();
+        if (!same && (!e->library->idle() || !e->downloader->idle()))
+            return;
+        if (!same)
+            e->cache->clear();
+        std::filesystem::rename(e->staged_path / "catalog.db", e->catalog_path);
+        if (!same)
+            e->library = std::move(candidate);
+        std::error_code ec;
+        std::filesystem::remove_all(e->staged_path, ec);
+        e->staged_path.clear();
+        *published = 1;
+    });
+}
+romm_result_t romm_engine_stats(romm_engine_t* e, char* buffer, size_t capacity, size_t* required) {
+    if (!e || !required || (!buffer && capacity))
+        return ROMM_ERROR_INVALID_ARGUMENT;
+    bool small = false;
+    auto r = protect([&] {
+        std::shared_lock<std::shared_mutex> lock(e->gate);
+        require_connected(e);
+        auto json = e->cache->snapshot().dump();
+        *required = json.size() + 1;
+        if (!buffer || capacity < *required) {
+            small = true;
+            return;
+        }
+        std::memcpy(buffer, json.c_str(), *required);
+    });
+    return r == ROMM_OK && small ? ROMM_ERROR_BUFFER_TOO_SMALL : r;
+}
+romm_result_t romm_engine_test_connection(romm_engine_t* e) {
+    if (!e)
+        return ROMM_ERROR_INVALID_ARGUMENT;
+    return protect([&] {
+        std::shared_lock<std::shared_mutex> lock(e->gate);
+        if (e->api)
+            e->api->authenticate();
+        else if (e->session_profile) {
+            const auto& p = *e->session_profile;
+            RomMApi candidate(p.server, p.username, p.password, {}, p.allow_http);
+            candidate.authenticate();
+        } else {
+            if (!e->connection.has_saved_connection())
+                throw StateError{};
+            e->connection.connect();
+        }
+    });
+}
+romm_result_t romm_engine_list_files(romm_engine_t* e, char* buffer, size_t capacity,
+                                     size_t* required) {
+    if (!e || !required || (!buffer && capacity))
+        return ROMM_ERROR_INVALID_ARGUMENT;
+    bool small = false;
+    auto r = protect([&] {
+        std::shared_lock<std::shared_mutex> lock(e->gate);
+        require_connected(e);
+        auto json = e->library->list_files().dump();
+        *required = json.size() + 1;
+        if (!buffer || capacity < *required) {
+            small = true;
+            return;
+        }
+        std::memcpy(buffer, json.c_str(), *required);
+    });
+    return r == ROMM_OK && small ? ROMM_ERROR_BUFFER_TOO_SMALL : r;
+}
+romm_result_t romm_engine_open_file(romm_engine_t* e, romm_file_id_t id, romm_handle_t* out) {
+    if (!e || !out)
+        return ROMM_ERROR_INVALID_ARGUMENT;
+    return protect([&] {
+        std::shared_lock<std::shared_mutex> lock(e->gate);
+        require_connected(e);
+        *out = e->library->open_file(id);
+    });
+}
+romm_result_t romm_engine_read_at(romm_engine_t* e, romm_handle_t h, uint64_t offset, void* buffer,
+                                  size_t size, size_t* count) {
+    if (!e || !count || (!buffer && size))
+        return ROMM_ERROR_INVALID_ARGUMENT;
+    *count = 0;
+    return protect([&] {
+        std::shared_lock<std::shared_mutex> lock(e->gate);
+        require_connected(e);
+        auto bytes = e->library->read_at(h, offset, size);
+        if (!bytes.empty())
+            std::memcpy(buffer, bytes.data(), bytes.size());
+        *count = bytes.size();
+    });
+}
+romm_result_t romm_engine_close_file(romm_engine_t* e, romm_handle_t h) {
+    if (!e)
+        return ROMM_ERROR_INVALID_ARGUMENT;
+    return protect([&] {
+        std::shared_lock<std::shared_mutex> lock(e->gate);
+        require_connected(e);
+        e->library->close_file(h);
+    });
+}
+}

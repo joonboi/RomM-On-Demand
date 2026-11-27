@@ -1,0 +1,196 @@
+#include "romm_api.hpp"
+
+#include <curl/curl.h>
+#include <limits>
+#include <memory>
+#include <utility>
+
+namespace romm {
+namespace {
+
+std::string normalize_server(std::string server, bool allow_http) {
+    const auto first = server.find_first_not_of(" \t\r\n");
+
+    if (first == std::string::npos)
+        throw HttpError("Server address required");
+
+    const auto last = server.find_last_not_of(" \t\r\n");
+
+    server = server.substr(first, last - first + 1);
+
+    if (server.rfind("http://", 0) == 0 && !allow_http)
+        server.replace(0, 7, "https://");
+    else if (server.find("://") == std::string::npos)
+        server.insert(0, "https://");
+
+    if ((server.rfind("https://", 0) != 0 && !(allow_http && server.rfind("http://", 0) == 0)) ||
+        server.find('\0') != std::string::npos ||
+        server.find_first_of("?#\r\n\t ") != std::string::npos)
+        throw HttpError("Invalid HTTPS server address");
+
+    std::unique_ptr<CURLU, decltype(&curl_url_cleanup)> url(curl_url(), curl_url_cleanup);
+
+    if (!url ||
+        curl_url_set(url.get(), CURLUPART_URL, server.c_str(), CURLU_DISALLOW_USER) != CURLUE_OK)
+        throw HttpError("Invalid HTTPS server address");
+
+    char* host = nullptr;
+
+    if (curl_url_get(url.get(), CURLUPART_HOST, &host, 0) != CURLUE_OK)
+        throw HttpError("Server hostname required");
+
+    std::unique_ptr<char, decltype(&curl_free)> hostname(host, curl_free);
+
+    if (!hostname || !*hostname)
+        throw HttpError("Server hostname required");
+
+    while (!server.empty() && server.back() == '/')
+        server.pop_back();
+
+    return server;
+}
+
+} // namespace
+
+RomMApi::RomMApi(std::string server, std::string username, const std::string& password,
+                 Transport transport, bool allow_http)
+    : server_(normalize_server(std::move(server), allow_http)), username_(std::move(username)),
+      http_(username_, password), transport_(std::move(transport)),
+      allow_http_(server_.rfind("http://", 0) == 0) {
+    if (username_.empty() || password.empty() || username_.find('\0') != std::string::npos ||
+        password.find('\0') != std::string::npos)
+        throw HttpError("Username and password required");
+}
+
+const std::string& RomMApi::server() const noexcept {
+    return server_;
+}
+
+const std::string& RomMApi::username() const noexcept {
+    return username_;
+}
+
+RomMApi::Json RomMApi::get_json(const std::string& endpoint) const {
+    const auto url = server_ + endpoint;
+
+    const std::map<std::string, std::string> headers{{"Accept", "application/json"}};
+
+    HttpOptions options{};
+    options.allow_http = allow_http_;
+    options.cancelled = [this] { return cancelled(); };
+
+    if (cancelled())
+        throw HttpCancelled("API request cancelled");
+
+    auto response =
+        transport_ ? transport_(url, headers, options) : http_.get(url, headers, options);
+
+    if (cancelled())
+        throw HttpCancelled("API request cancelled");
+
+    if (response.status == 401)
+        throw AuthenticationError("RomM credentials rejected");
+
+    if (response.status != 200)
+        throw HttpError("Unexpected RomM HTTP status: " + std::to_string(response.status));
+
+    try {
+        return Json::parse(response.body.begin(), response.body.end());
+    } catch (const Json::exception&) {
+        throw HttpProtocolError("Invalid RomM JSON response");
+    }
+}
+
+void RomMApi::authenticate() const {
+    const auto platforms = get_platforms();
+
+    if (!platforms.is_array())
+        throw HttpProtocolError("Invalid RomM platform response");
+}
+
+RomMApi::Json RomMApi::get_platforms() const {
+    return get_json("/api/platforms");
+}
+
+RomMApi::Json RomMApi::get_rom(std::uint64_t rom_id) const {
+    return get_json("/api/roms/" + std::to_string(rom_id));
+}
+
+RomMApi::Json RomMApi::get_roms(std::uint64_t limit, std::uint64_t offset) const {
+    if (limit == 0)
+        throw HttpError("Page size must be positive");
+
+    return get_json("/api/roms?limit=" + std::to_string(limit) +
+                    "&offset=" + std::to_string(offset) +
+                    "&with_files=true"
+                    "&with_char_index=false"
+                    "&with_filter_values=false"
+                    "&with_rom_id_index=false"
+                    "&with_total=true");
+}
+
+void RomMApi::for_each_rom(const std::function<void(const Json&)>& callback,
+                           std::uint64_t page_size) const {
+    if (!callback || page_size == 0)
+        throw HttpError("Invalid catalog iteration");
+
+    std::uint64_t offset = 0;
+
+    while (true) {
+        const auto page = get_roms(page_size, offset);
+
+        if (!page.is_object() || !page.contains("items") || !page["items"].is_array() ||
+            !page.contains("total") || !page["total"].is_number_integer())
+            throw HttpError("Invalid RomM catalog page");
+
+        const auto& items = page["items"];
+
+        if (page["total"] < 0)
+            throw HttpError("Invalid catalog total");
+
+        const auto total = page["total"].get<std::uint64_t>();
+
+        if (items.size() > page_size || offset > total || items.size() > total - offset)
+            throw HttpError("Inconsistent catalog page");
+
+        if (items.empty()) {
+            if (offset < total)
+                throw HttpError("Incomplete catalog response");
+
+            return;
+        }
+
+        for (const auto& item : items)
+            callback(item);
+
+        offset += items.size();
+
+        if (offset >= total)
+            return;
+    }
+}
+
+std::string RomMApi::content_url(std::uint64_t file_id, const std::string& filename) const {
+    if (filename.empty() || filename == "." || filename == ".." ||
+        filename.find('\0') != std::string::npos)
+        throw HttpError("Invalid content filename");
+
+    return server_ + "/api/roms/" + std::to_string(file_id) + "/files/content/" +
+           HttpClient::encode_path_segment(filename);
+}
+
+HttpResponse RomMApi::content_range(std::uint64_t id, const std::string& filename,
+                                    const std::map<std::string, std::string>& headers,
+                                    HttpOptions options) const {
+    options.allow_http = allow_http_;
+    auto previous = options.cancelled;
+    options.cancelled = [this, previous] { return cancelled() || (previous && previous()); };
+
+    if (options.cancelled())
+        throw HttpCancelled("Content request cancelled");
+
+    const auto url = content_url(id, filename);
+    return transport_ ? transport_(url, headers, options) : http_.get(url, headers, options);
+}
+
+} // namespace romm

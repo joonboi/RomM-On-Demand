@@ -1,0 +1,6 @@
+{
+    global:
+        romm_*;
+    local:
+        *;
+};

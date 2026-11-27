@@ -1,0 +1,152 @@
+#pragma once
+#include "progressive.hpp"
+#include "catalog.hpp"
+namespace romm {
+struct InvalidHandle : std::runtime_error {
+    InvalidHandle() : std::runtime_error("Invalid file handle") {}
+};
+class VirtualLibrary {
+    using Json = BlockCache::Json;
+    struct Handle {
+        uint64_t id;
+        std::chrono::steady_clock::time_point opened = std::chrono::steady_clock::now();
+        uint64_t reads = 0;
+        std::set<uint64_t> blocks;
+    };
+    BlockCache& cache_;
+    ProgressiveDownloader& downloader_;
+    Json settings_;
+    std::mutex mutex_;
+    std::map<uint64_t, Json> files_;
+    std::map<std::string, uint64_t> paths_;
+    std::map<std::string, std::set<std::string>> directories_;
+    std::map<uint64_t, Handle> handles_;
+    std::map<uint64_t, size_t> active_;
+    std::set<uint64_t> progressive_;
+    inline static std::mutex handle_id_mutex_;
+    inline static uint64_t next_ = 1;
+    bool closed_ = false;
+    uint64_t open_locked(uint64_t id) {
+        if (closed_)
+            throw std::logic_error("Library closed");
+        if (!files_.count(id))
+            throw std::out_of_range("File not found");
+        uint64_t h;
+        {
+            std::lock_guard<std::mutex> id_lock(handle_id_mutex_);
+            if (!next_)
+                throw std::overflow_error("Handle space exhausted");
+            h = next_++;
+        }
+        handles_.emplace(h, Handle{id, std::chrono::steady_clock::now(), 0, {}});
+        ++active_[id];
+        return h;
+    }
+
+  public:
+    VirtualLibrary(Catalog& catalog, BlockCache& cache, ProgressiveDownloader& downloader,
+                   Json settings = {}, Catalog::Platforms platforms = std::nullopt)
+        : cache_(cache), downloader_(downloader), settings_(std::move(settings)) {
+        if (settings_.is_null())
+            settings_ = Json::object();
+        directories_["/"];
+        for (auto& f : catalog.list_files(platforms)) {
+            auto id = f.at("file_id").get<uint64_t>();
+            auto path = f.at("virtual_path").get<std::string>();
+            if (!files_.emplace(id, f).second || !paths_.emplace(path, id).second)
+                throw std::runtime_error("Duplicate catalog entry");
+            std::string parent = "/";
+            size_t pos = 1;
+            while (pos < path.size()) {
+                auto end = path.find('/', pos);
+                auto name = path.substr(pos, end == std::string::npos ? end : end - pos);
+                directories_[parent].insert(name);
+                if (end == std::string::npos)
+                    break;
+                parent = path.substr(0, end);
+                pos = end + 1;
+            }
+        }
+        for (const auto& p : paths_)
+            if (directories_.count(p.first))
+                throw std::runtime_error("File/directory collision");
+    }
+    Json list_files() {
+        std::lock_guard<std::mutex> lock(mutex_);
+        Json result = Json::array();
+        for (const auto& p : paths_)
+            result.push_back(files_.at(p.second));
+        return result;
+    }
+    uint64_t open_file(uint64_t id) {
+        std::lock_guard<std::mutex> lock(mutex_);
+        return open_locked(id);
+    }
+    uint64_t open(const std::string& path) {
+        std::lock_guard<std::mutex> lock(mutex_);
+        return open_locked(paths_.at(path));
+    }
+    BlockCache::Bytes read_at(uint64_t h, uint64_t offset, size_t size) {
+        Json file;
+        {
+            std::lock_guard<std::mutex> lock(mutex_);
+            auto i = handles_.find(h);
+            if (i == handles_.end())
+                throw InvalidHandle();
+            file = files_.at(i->second.id);
+        }
+        auto data = cache_.read(file, offset, size);
+        if (data.empty())
+            return data;
+        std::lock_guard<std::mutex> lock(mutex_);
+        auto i = handles_.find(h);
+        if (i == handles_.end())
+            return data;
+        auto& entry = i->second;
+        ++entry.reads;
+        auto last = (offset + data.size() - 1) / cache_.block_size;
+        auto minimum = settings_.value("minimum_unique_blocks", 2u);
+        for (auto b = offset / cache_.block_size; b <= last && entry.blocks.size() < minimum; ++b)
+            entry.blocks.insert(b);
+        if (!progressive_.count(entry.id) && settings_.value("enabled", true) &&
+            file.at("size_bytes").get<uint64_t>() >=
+                settings_.value("minimum_file_size_mib", 32ULL) * 1048576ULL &&
+            entry.reads >= settings_.value("minimum_read_calls", 8ULL) &&
+            entry.blocks.size() >= minimum &&
+            std::chrono::duration<double>(std::chrono::steady_clock::now() - entry.opened)
+                    .count() >= settings_.value("minimum_open_seconds", .5)) {
+            downloader_.start(file, last);
+            progressive_.insert(entry.id);
+        }
+        if (progressive_.count(entry.id))
+            downloader_.notify_read(file, offset, data.size());
+        return data;
+    }
+    void close_file(uint64_t h) {
+        std::lock_guard<std::mutex> lock(mutex_);
+        auto i = handles_.find(h);
+        if (i == handles_.end())
+            throw InvalidHandle();
+        auto id = i->second.id;
+        handles_.erase(i);
+        if (--active_.at(id) == 0) {
+            active_.erase(id);
+            progressive_.erase(id);
+            downloader_.stop(id);
+        }
+    }
+    bool idle() {
+        std::lock_guard<std::mutex> lock(mutex_);
+        return handles_.empty();
+    }
+    void shutdown() {
+        std::lock_guard<std::mutex> lock(mutex_);
+        closed_ = true;
+        for (auto id : progressive_)
+            downloader_.stop(id);
+        progressive_.clear();
+        active_.clear();
+        handles_.clear();
+    }
+};
+} // namespace romm

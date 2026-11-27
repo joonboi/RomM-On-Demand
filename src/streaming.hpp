@@ -1,0 +1,101 @@
+#pragma once
+#include "romm_api.hpp"
+#include <atomic>
+#include <condition_variable>
+#include <list>
+#include <set>
+#include <mutex>
+#include <chrono>
+namespace romm {
+enum class StreamCode {
+    network,
+    authentication,
+    unavailable,
+    changed,
+    integrity,
+    cancelled,
+    protocol
+};
+struct StreamError : std::runtime_error {
+    StreamCode code;
+    double retry_after;
+    StreamError(StreamCode c, const char* message, double delay = 0)
+        : std::runtime_error(message), code(c), retry_after(delay) {}
+};
+class RequestScheduler {
+    std::mutex mutex_;
+    std::condition_variable cv_;
+    bool closed_ = false;
+    unsigned capacity_[2], active_[2] = {}, waiting_[2] = {};
+
+  public:
+    explicit RequestScheduler(unsigned foreground = 1, unsigned background = 2);
+    class Slot {
+        RequestScheduler& owner_;
+        unsigned p_;
+
+      public:
+        Slot(RequestScheduler&, bool, const std::atomic_bool*);
+        ~Slot();
+        Slot(const Slot&) = delete;
+        Slot& operator=(const Slot&) = delete;
+    };
+    void check(const std::atomic_bool* cancel = nullptr);
+    bool cancelled(const std::atomic_bool* cancel = nullptr);
+    void shutdown();
+    void wake();
+};
+class BlockCache {
+  public:
+    using Bytes = std::vector<unsigned char>;
+    using Json = RomMApi::Json;
+    using Key = std::pair<std::uint64_t, std::uint64_t>;
+    BlockCache(RomMApi&, RequestScheduler&, std::size_t block = 1048576,
+               std::size_t capacity = 2147483648ULL, unsigned attempts = 3, double delay = .5,
+               HttpOptions options = {});
+    Bytes fetch(const Json&, std::uint64_t, bool background = false,
+                const std::atomic_bool* cancel = nullptr);
+    Bytes read(const Json&, std::uint64_t offset, std::size_t size);
+    bool verify(const Json&);
+    bool contains(Key);
+    void clear();
+    Json stats();
+    Json priority_stats();
+    Json per_file_stats();
+    Json snapshot();
+    const std::size_t block_size, max_size;
+
+  private:
+    RomMApi& api_;
+    RequestScheduler& scheduler_;
+    unsigned attempts_;
+    double delay_;
+    HttpOptions options_;
+    std::mutex mutex_;
+    std::condition_variable cv_;
+    std::set<Key> pending_;
+    std::list<Key> lru_;
+    std::map<Key, std::pair<Bytes, std::list<Key>::iterator>> blocks_;
+    std::map<std::uint64_t, std::string> etags_;
+    std::map<std::uint64_t, StreamCode> invalid_;
+    std::size_t bytes_ = 0;
+    std::uint64_t hits_ = 0, misses_ = 0, requests_ = 0, downloaded_ = 0, evictions_ = 0,
+                  errors_ = 0, waits_ = 0;
+    struct Counters {
+        uint64_t requests = 0, bytes = 0, hits = 0, misses = 0, errors = 0, time_ms = 0;
+        Json json() const {
+            return {{"http_requests", requests}, {"downloaded_bytes", bytes},
+                    {"cache_hits", hits},        {"cache_misses", misses},
+                    {"http_errors", errors},     {"http_time_ms", time_ms}};
+        }
+    };
+    Counters priority_[2];
+    std::map<uint64_t, Counters> files_;
+    Json stats_locked() const;
+    Json priority_stats_locked() const;
+    Json per_file_stats_locked() const;
+    void valid(std::uint64_t);
+    void invalidate(std::uint64_t, StreamCode);
+    Bytes once(const Json&, std::uint64_t, bool, const std::atomic_bool*);
+};
+} // namespace romm
