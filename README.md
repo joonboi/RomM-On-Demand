@@ -1,10 +1,10 @@
 <p align="center">
-  <img src="assets/icons/logo.svg" alt="RomM On-Demand logo" width="192">
+  <img src="assets/icons/logo.svg" alt="RomM-On-Demand logo" width="192">
 </p>
 
-<h1 align="center">RomM On-Demand</h1>
+<h1 align="center">RomM-On-Demand</h1>
 
-RomM On-Demand is a C++17 library for accessing ROMs hosted on a RomM server through on-demand streaming and RAM caching. Designed for integration into emulators, frontends and standalone applications, it provides catalog synchronization, random-access file reads and progressive downloading through a C-compatible API.
+RomM-On-Demand is a C++17 library for accessing ROMs hosted on a RomM server through on-demand streaming and RAM caching. Designed for integration into emulators, frontends and standalone applications, it provides catalog synchronization, random-access file reads and progressive downloading through a C-compatible API.
 
 The library supports shared and static builds. The host application provides the user interface, file selection and, where needed, filesystem integration.
 
@@ -190,12 +190,12 @@ AI tools were used to accelerate development, assist with implementation, and su
 
 ## Branding and acknowledgements
 
-RomM On-Demand is an independent, unofficial project designed to integrate with [RomM](https://romm.app/). It is not an official RomM application and is not affiliated with or endorsed by the RomM project.
+RomM-On-Demand is an independent, unofficial project designed to integrate with [RomM](https://romm.app/). It is not an official RomM application and is not affiliated with or endorsed by the RomM project.
 
-The original RomM logo was created by the [RomM project](https://github.com/rommapp/romm) and is incorporated into the RomM On-Demand logo with permission.
+The original RomM logo was created by the [RomM project](https://github.com/rommapp/romm) and is incorporated into the RomM-On-Demand logo with permission.
 
-All rights to the original RomM name and artwork remain with their respective owners. Their use is separate from the MIT license covering the RomM On-Demand software.
+All rights to the original RomM name and artwork remain with their respective owners. Their use is separate from the MIT license covering the RomM-On-Demand software.
 
 ## License
 
-RomM On-Demand is licensed under the [MIT License](LICENSE). Third-party dependencies retain their respective licenses.
+RomM-On-Demand is licensed under the [MIT License](LICENSE). Third-party dependencies retain their respective licenses.
