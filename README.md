@@ -22,10 +22,11 @@ The library supports shared and static builds. The host application provides the
 | Platform | Architecture | Tested compiler | Library formats |
 | --- | --- | --- | --- |
 | Linux | x86_64 | GCC, Clang | .so, .a |
+| Linux | ARM64 (aarch64) | GCC | .so, .a |
 | Windows 10+ | x86_64 | MSVC 2022 | .dll, .lib |
 | macOS 13+ | x86_64 | Apple Clang | .dylib, .a |
 
-Validation was performed on Ubuntu, Windows 10 and macOS 13. Newer Windows and Intel macOS versions are expected to be compatible but have not been independently validated. Other architectures and operating systems have not yet been validated. The public ABI version is 1.
+Validation was performed on Ubuntu, Raspberry Pi OS (64-bit, Raspberry Pi 5), Windows 10 and macOS 13. Linux ARM64 compatibility was verified against v1.0.0 without engine source modifications. Newer Windows and Intel macOS versions are expected to be compatible but have not been independently validated. Architectures and operating systems not listed above have not yet been validated. The public ABI version is 1.
 
 ## Build requirements
 
@@ -70,6 +71,8 @@ cmake --install build/linux-shared --config Release --prefix "$HOME/.local"
 ```
 
 For a static build, use a different build directory and set `-DBUILD_SHARED_LIBS=OFF`.
+
+The same build instructions apply to native Linux ARM64 systems. On memory-constrained devices, use `--parallel 1` when building and configure an appropriate RAM cache capacity through the public API.
 
 ### Windows
 
