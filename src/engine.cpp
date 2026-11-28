@@ -381,7 +381,7 @@ romm_result_t romm_engine_refresh_catalog(romm_engine_t* e, int reuse_staged, in
         }
         if (e->staged_path.empty()) {
             auto base = e->root / ("refresh-" + catalog_identity(*e->api));
-            // Claim a unique staging directory without overwriting another process.
+            // Avoid staging directory collisions.
             for (unsigned i = 0;; ++i) {
                 auto candidate = base;
                 candidate += std::to_string(i);

@@ -2,7 +2,6 @@
 
 #include <stdexcept>
 #include <string>
-#include <vector>
 #include <openssl/rand.h>
 
 #ifdef _WIN32

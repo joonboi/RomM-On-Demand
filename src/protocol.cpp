@@ -82,8 +82,7 @@ ProtocolResult resolve_protocol(const std::string& address) {
     if (certificate_failure(secure.result))
         return {ProtocolStatus::CertificateFailure, https};
 
-    // An HTTPS response means TLS worked.
-    // Do not downgrade because of an HTTP status code.
+    // Never downgrade on an HTTPS response.
     if (secure.result == CURLE_OK)
         return {ProtocolStatus::Unavailable, https};
 

@@ -8,6 +8,6 @@ namespace romm {
 
 void atomic_write(const std::filesystem::path& destination, std::string_view data);
 
-}
+} // namespace romm
 
 #endif

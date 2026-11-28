@@ -39,6 +39,7 @@ class AuthenticationError : public HttpError {
   public:
     using HttpError::HttpError;
 };
+
 class HttpProtocolError : public HttpError {
   public:
     using HttpError::HttpError;

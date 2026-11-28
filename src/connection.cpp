@@ -32,7 +32,7 @@ ProtocolResult ConnectionManager::configure(const ConnectionProfile& profile) {
 
     RomMApi candidate(resolved.server, profile.username, profile.password, {}, approved_http);
 
-    // Validate before replacing any existing credentials.
+    // Authenticate before replacing credentials.
     candidate.authenticate();
 
     vault_.save({candidate.server(), candidate.username(), profile.password, approved_http});
