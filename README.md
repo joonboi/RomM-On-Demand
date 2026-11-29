@@ -19,14 +19,15 @@ The library supports shared and static builds. The host application provides the
 
 ## Platform support
 
-| Platform | Architecture | Tested compiler | Library formats |
+| Platform | Architectures | Compiler | Library formats |
 | --- | --- | --- | --- |
-| Linux | x86_64 | GCC, Clang | .so, .a |
-| Linux | ARM64 (aarch64) | GCC | .so, .a |
-| Windows 10+ | x86_64 | MSVC 2022 | .dll, .lib |
-| macOS 13+ | x86_64 | Apple Clang | .dylib, .a |
+| Linux | AMD64, ARM64 | GCC, Clang | .so, .a |
+| Windows 10+ | AMD64, ARM64 | MSVC 2022 | .dll, .lib |
+| macOS 13+ | Intel, Apple Silicon | Apple Clang | .dylib, .a |
 
-Validation was performed on Ubuntu, Raspberry Pi OS (64-bit, Raspberry Pi 5), Windows 10 and macOS 13. Linux ARM64 compatibility was verified against v1.0.0 without engine source modifications. Newer Windows and Intel macOS versions are expected to be compatible but have not been independently validated. Architectures and operating systems not listed above have not yet been validated. The public ABI version is 1.
+The same engine source builds for all six targets. Testing has been carried out on Ubuntu, Raspberry Pi OS (Raspberry Pi 5), Windows 10 and Intel macOS 13. Windows ARM64 and Apple Silicon static builds compile successfully, but have not yet been tested on their respective hardware.
+
+The public ABI version is 1.
 
 ## Build requirements
 
@@ -90,6 +91,8 @@ cmake --install build/windows-shared --config Release --prefix "$HOME/RomM-SDK"
 
 For static RomM linkage, use a separate build directory and `-DBUILD_SHARED_LIBS=OFF`. The x64-windows triplet still uses shared third-party dependencies. Deploy the required dependency DLLs and MSVC runtime alongside the application or in an appropriate runtime search path. Shared RomM consumers also need romm.dll; the .lib produced by a shared build is its import library.
 
+For Windows ARM64, install the same dependencies using the `arm64-windows` triplet, select `-A ARM64` and set `-DVCPKG_TARGET_TRIPLET=arm64-windows`. Use a separate build directory and installation prefix. The static RomM build (`-DBUILD_SHARED_LIBS=OFF`) has been compiled successfully for ARM64; shared builds and runtime behavior have not yet been tested. Install the ARM64 C++ build tools in Visual Studio or Build Tools first.
+
 ### macOS
 
 Install Xcode Command Line Tools, CMake, Git and a bootstrapped vcpkg checkout. The following is the tested Intel macOS configuration:
@@ -105,6 +108,8 @@ cmake --install build/macos-shared --config Release --prefix "$HOME/RomM-SDK"
 ```
 
 For static linkage, use a separate build directory and `-DBUILD_SHARED_LIBS=OFF`. The tested x64-osx triplet links third-party libraries statically. Shared library consumers must arrange for the installed RomM dylib to be available through their application runtime search paths.
+
+For Apple Silicon, use the `arm64-osx` triplet for all dependencies and set `-DCMAKE_OSX_ARCHITECTURES=arm64` and `-DVCPKG_TARGET_TRIPLET=arm64-osx`. Use a separate build directory and installation prefix. The static RomM build (`-DBUILD_SHARED_LIBS=OFF`) has been successfully cross-compiled on Intel macOS; shared builds and runtime behavior have not yet been tested on Apple Silicon.
 
 ## Integration
 
