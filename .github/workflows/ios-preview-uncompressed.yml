@@ -1,0 +1,35 @@
+name: Prepare uncompressed iOS preview package
+on:
+  push:
+    branches: [preview/ios-swift-package]
+    paths: ['.github/workflows/ios-preview-uncompressed.yml']
+permissions:
+  contents: write
+jobs:
+  package:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Reuse published binary without rebuilding
+        shell: bash
+        run: |
+          set -euo pipefail
+          base=https://github.com/joonboi/RomM-On-Demand/releases/download/1.0.0-ios-preview.1
+          curl --fail --location --retry 3 "$base/RomM-On-Demand.xcframework.zip" -o "$RUNNER_TEMP/engine.zip"
+          echo '17e639c12d725905558001a27fc232e6f389c36996c11bd7447e599898a0de36  engine.zip' | (cd "$RUNNER_TEMP" && sha256sum -c)
+          curl --fail --location --retry 3 "$base/RomM-On-Demand-iOS-preview-notices.zip" -o "$RUNNER_TEMP/notices.zip"
+          unzip -q "$RUNNER_TEMP/engine.zip"
+          unzip -q "$RUNNER_TEMP/notices.zip" -d ios-preview-notices
+          test -f RomM-On-Demand.xcframework/ios-arm64/libRomMOnDemand.a
+          python3 - <<'PY'
+          from pathlib import Path
+          p = Path('Package.swift')
+          s = p.read_text()
+          start = s.index('            url:')
+          end = s.index('\n        )', start)
+          p.write_text(s[:start] + '            path: "RomM-On-Demand.xcframework"' + s[end:])
+          PY
+          git add Package.swift ios-preview-notices
+          git add -f RomM-On-Demand.xcframework
+          git -c user.name='github-actions[bot]' -c user.email='41898282+github-actions[bot]@users.noreply.github.com' commit -m 'Host verified uncompressed iOS preview XCFramework'
+          git push origin HEAD:refs/heads/preview/ios-swift-package
