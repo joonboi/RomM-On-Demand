@@ -1,0 +1,9 @@
+module RomMOnDemand {
+  header "romm/romm.h"
+  export *
+  link "c++"
+  link "z"
+  link framework "Security"
+  link framework "CoreFoundation"
+  link framework "SystemConfiguration"
+}
