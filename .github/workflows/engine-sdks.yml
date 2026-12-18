@@ -33,7 +33,7 @@ jobs:
       commit: ${{ steps.source.outputs.commit }}
       version: ${{ steps.source.outputs.version }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v5
         with:
           fetch-depth: 0
 
@@ -53,22 +53,22 @@ jobs:
     if: inputs.platform == 'all' || inputs.platform == 'android'
     runs-on: ubuntu-24.04
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v5
         with:
           path: infrastructure
 
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v5
         with:
           ref: ${{ needs.resolve.outputs.commit }}
           path: engine
 
-      - uses: actions/setup-java@v4
+      - uses: actions/setup-java@v5
         with:
           distribution: temurin
           java-version: '17'
 
       - name: Set up Android SDK
-        uses: android-actions/setup-android@v3
+        uses: android-actions/setup-android@v4
 
       - name: Prepare Android build tools
         run: |
@@ -93,7 +93,7 @@ jobs:
         working-directory: engine
         run: bash scripts/build-android-engine.sh
 
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v6
         with:
           name: Engine-${{ needs.resolve.outputs.version }}-Android-SDK
           path: engine/dist/android/
@@ -104,11 +104,11 @@ jobs:
     if: inputs.platform == 'all' || inputs.platform == 'ios'
     runs-on: macos-15
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v5
         with:
           path: infrastructure
 
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v5
         with:
           ref: ${{ needs.resolve.outputs.commit }}
           path: engine
@@ -136,7 +136,7 @@ jobs:
         working-directory: engine
         run: bash ../infrastructure/scripts/build-ios-engine.sh
 
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v6
         with:
           name: Engine-${{ needs.resolve.outputs.version }}-iOS-SDK
           path: engine/dist/ios/
@@ -152,11 +152,11 @@ jobs:
       run:
         shell: bash
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v5
         with:
           path: infrastructure
 
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v5
         with:
           ref: ${{ needs.resolve.outputs.commit }}
           path: engine
@@ -188,7 +188,7 @@ jobs:
 
           bash ../infrastructure/scripts/finalize-switch-sdk.sh
 
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v6
         with:
           name: Engine-${{ needs.resolve.outputs.version }}-Switch-SDK
           path: |
