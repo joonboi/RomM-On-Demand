@@ -92,7 +92,7 @@ cmake -S "$work/sdk/examples/basic" \
 
 cmake --build "$work/consumer" --parallel 2
 
-test -s "$work/consumer/romm_example"
+test -s "$work/consumer/romm_example.elf"
 
 echo "PASS: Relocated SDK consumer linked"
 
