@@ -153,6 +153,7 @@ jobs:
         run: |
           apt-get update
           apt-get install -y gh
+          git config --global --add safe.directory "$GITHUB_WORKSPACE"
       - name: Download and verify published SDK
         env:
           GH_TOKEN: ${{ github.token }}
