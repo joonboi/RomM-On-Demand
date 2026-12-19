@@ -41,12 +41,12 @@ The validators demonstrate connection, browsing and streaming on real hardware. 
 ### Nintendo Switch
 
 <p align="center">
-  <img src="assets/screenshots/switch-streaming.jpg" width="80%" alt="Nintendo Switch validator streaming">
+  <img src="assets/screenshots/switch-streaming.jpg" width="80%" alt="Switch validator 1.2.0 catalog and streaming validation">
 </p>
 
 <p align="center">
-  <img src="assets/screenshots/switch-initialization.jpg" width="48%" alt="Nintendo Switch validator connection">
-  <img src="assets/screenshots/switch-library.jpg" width="48%" alt="Nintendo Switch validator library">
+  <img src="assets/screenshots/switch-connection.jpg" width="48%" alt="Switch validator 1.2.0 connection screen">
+  <img src="assets/screenshots/switch-validation.jpg" width="48%" alt="Switch validator 1.2.0 database validation">
 </p>
 
 ### Android — Meta Quest 3
