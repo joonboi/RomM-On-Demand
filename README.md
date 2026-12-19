@@ -58,7 +58,11 @@ The validators demonstrate connection, browsing and streaming on real hardware. 
 ### iOS and iPadOS
 
 <p align="center">
-  <img src="assets/screenshots/iphone.png" width="30%" alt="iPhone validator">
+  <img src="assets/screenshots/iphone.png" width="36%" alt="iPhone validator 1.2.0 connection">
+  <img src="assets/screenshots/iphone-streaming.png" width="36%" alt="iPhone validator 1.2.0 streaming validation">
+</p>
+
+<p align="center">
   <img src="assets/screenshots/ipad.png" width="60%" alt="iPad validator">
 </p>
 
