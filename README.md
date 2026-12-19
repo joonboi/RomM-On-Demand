@@ -63,7 +63,12 @@ The validators demonstrate connection, browsing and streaming on real hardware. 
 </p>
 
 <p align="center">
-  <img src="assets/screenshots/ipad.png" width="60%" alt="iPad validator">
+  <img src="assets/screenshots/ipad.png" width="48%" alt="iPad validator 1.2.0 connection">
+  <img src="assets/screenshots/ipad-catalog.png" width="48%" alt="iPad validator 1.2.0 content filtering and catalog">
+</p>
+
+<p align="center">
+  <img src="assets/screenshots/ipad-streaming.png" width="80%" alt="iPad validator 1.2.0 catalog and streaming validation">
 </p>
 
 ## Try it
