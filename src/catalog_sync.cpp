@@ -10,6 +10,7 @@
 #include <ctime>
 #include <sstream>
 #include <iomanip>
+#include <optional>
 namespace romm {
 using Json = Catalog::Json;
 std::string catalog_identity(const RomMApi& api) {
@@ -125,9 +126,27 @@ static std::string firmware_path(const std::string& platform,
     return result;
 }
 
-static Json discover_firmware(const RomMApi& api) {
+// The server's firmware, or nothing when it answers with an error or something other than a list.
+// The games still sync then, and the stored firmware stays. A lost connection fails the whole sync,
+// which leaves the stored catalog as it is.
+static std::optional<Json> list_firmware(const RomMApi& api) {
+    try {
+        return api.get_firmware();
+    } catch (const HttpStatusError&) {
+        return std::nullopt;
+    } catch (const HttpProtocolError&) {
+        return std::nullopt;
+    }
+}
+
+static Json discover_firmware(const RomMApi& api, const Catalog& stored) {
     auto result = Json::array();
-    const auto firmware = api.get_firmware();
+    const auto listed = list_firmware(api);
+
+    if (!listed)
+        return stored.list_firmware();
+
+    const auto& firmware = *listed;
 
     if (firmware.empty())
         return result;
@@ -139,48 +158,56 @@ static Json discover_firmware(const RomMApi& api) {
 
     std::map<std::uint64_t, std::string> platform_folders;
 
+    // Entries that can't be placed are skipped, so the games still sync.
     for (const auto& platform : platforms) {
-        const auto id = number(platform.at("id")).get<std::uint64_t>();
-        const auto folder = platform.at("fs_slug").get<std::string>();
+        try {
+            const auto id = number(platform.at("id")).get<std::uint64_t>();
+            const auto folder = platform.at("fs_slug").get<std::string>();
 
-        if (!safe_segment(folder))
-            throw std::runtime_error("Invalid firmware platform folder");
-
-        platform_folders.emplace(id, folder);
+            if (safe_segment(folder))
+                platform_folders.emplace(id, folder);
+        } catch (const std::exception&) {
+            continue;
+        }
     }
 
     for (const auto& file : firmware) {
-        if (flag(file, "missing_from_fs"))
+        try {
+            if (flag(file, "missing_from_fs"))
+                continue;
+
+            const auto remote_id = number(file.at("id")).get<std::uint64_t>();
+            const auto platform_id =
+                number(file.at("platform_id")).get<std::uint64_t>();
+
+            const auto& folder = platform_folders.at(platform_id);
+            const auto filename = file.at("file_name").get<std::string>();
+            const auto full_path = file.at("full_path").get<std::string>();
+
+            result.push_back({
+                {"file_id", firmware_file_id(remote_id)},
+                {"platform_id", platform_id},
+                {"platform_slug", folder},
+                {"filename", filename},
+                {"file_path", optional(file, "file_path")},
+                {"full_path", full_path},
+                {"virtual_path", firmware_path(folder, filename, full_path)},
+                {"size_bytes", number(file.at("file_size_bytes"))},
+                {"updated_at", optional(file, "updated_at")},
+                {"md5_hash", optional(file, "md5_hash")},
+                {"sha1_hash", optional(file, "sha1_hash")},
+                {"crc_hash", optional(file, "crc_hash")}
+            });
+        } catch (const std::exception&) {
             continue;
-
-        const auto remote_id = number(file.at("id")).get<std::uint64_t>();
-        const auto platform_id =
-            number(file.at("platform_id")).get<std::uint64_t>();
-
-        const auto& folder = platform_folders.at(platform_id);
-        const auto filename = file.at("file_name").get<std::string>();
-        const auto full_path = file.at("full_path").get<std::string>();
-
-        result.push_back({
-            {"file_id", firmware_file_id(remote_id)},
-            {"platform_id", platform_id},
-            {"platform_slug", folder},
-            {"filename", filename},
-            {"file_path", optional(file, "file_path")},
-            {"full_path", full_path},
-            {"virtual_path", firmware_path(folder, filename, full_path)},
-            {"size_bytes", number(file.at("file_size_bytes"))},
-            {"updated_at", optional(file, "updated_at")},
-            {"md5_hash", optional(file, "md5_hash")},
-            {"sha1_hash", optional(file, "sha1_hash")},
-            {"crc_hash", optional(file, "crc_hash")}
-        });
+        }
     }
 
     return result;
 }
 
-Catalog::Json synchronize_catalog(Catalog& catalog, const RomMApi& api, std::uint64_t page_size) {
+Catalog::Json synchronize_catalog(Catalog& catalog, const RomMApi& api, std::uint64_t page_size,
+                                  const Catalog* stored) {
     auto identity = catalog_identity(api);
     auto old = catalog.get_info("identity");
     if (old && *old != identity)
@@ -237,7 +264,7 @@ Catalog::Json synchronize_catalog(Catalog& catalog, const RomMApi& api, std::uin
             }
         },
         page_size);
-    const auto firmware = discover_firmware(api);
+    const auto firmware = discover_firmware(api, stored ? *stored : catalog);
     auto now = std::time(nullptr);
     std::tm utc{};
 #ifdef _WIN32
