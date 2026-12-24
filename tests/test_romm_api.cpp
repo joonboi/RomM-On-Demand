@@ -1,3 +1,4 @@
+#include <functional>
 #include <gtest/gtest.h>
 #include "romm_api.hpp"
 #include "content_id.hpp"
@@ -257,4 +258,208 @@ TEST(RomMApi, DoesNotHideFirmwareServerErrors) {
         });
 
     EXPECT_THROW(api.get_firmware(), romm::HttpError);
+}
+
+namespace {
+// A server that gives out login sessions and records what each request was sent with.
+struct SessionServer {
+    struct Request {
+        std::string path, cookie;
+        bool post;
+    };
+    std::vector<Request> requests;
+    long login_status = 200;
+    bool unreachable = false, sessions = true;
+    std::function<void(const romm::HttpOptions&)> during_login = [](const auto&) {};
+    int logins = 0;
+    std::string live; // the session the server knows
+    RomMApi api{"https://example.invalid", "test", "password",
+                [this](const std::string& url, const std::map<std::string, std::string>& headers,
+                       const romm::HttpOptions& options) {
+                    auto cookie = headers.count("Cookie") ? headers.at("Cookie") : "";
+                    auto path = url.substr(std::string("https://example.invalid").size());
+                    requests.push_back({path, cookie, options.post});
+                    if (path == "/api/login") {
+                        during_login(options);
+                        if (unreachable)
+                            throw HttpError("Connection lost");
+                        auto r = response("null", login_status);
+                        if (login_status == 200 && sessions) {
+                            live = "romm_session=s" + std::to_string(++logins);
+                            r.headers["set-cookie"] = "romm_csrftoken=x; path=/\n" + live +
+                                                      "; path=/; Max-Age=1209600; httponly";
+                        }
+                        return r;
+                    }
+                    auto r = response("[]");
+                    if (!cookie.empty())
+                        r.headers["set-cookie"] =
+                            cookie == live ? live + "; path=/; Max-Age=1209600; httponly"
+                                           : "romm_session=null; path=/; expires=Thu, 01 Jan 1970";
+                    return r;
+                }};
+
+    // A server whose session has ended, so that the next request logs in.
+    void lose_session() {
+        api.log_in();
+        live = "";
+        api.get_platforms();
+        requests.clear();
+    }
+    int login_attempts() const {
+        int count = 0;
+        for (auto& r : requests)
+            count += r.path == "/api/login";
+        return count;
+    }
+};
+} // namespace
+
+TEST(RomMApi, SendsTheLoginSessionWithLaterRequests) {
+    SessionServer s;
+    s.api.log_in();
+    s.api.get_platforms();
+    s.api.content_range(5, "game.iso", {{"Range", "bytes=0-3"}}, {});
+    ASSERT_EQ(s.requests.size(), 3u);
+    EXPECT_EQ(s.requests[0].path, "/api/login");
+    EXPECT_TRUE(s.requests[0].post);
+    EXPECT_EQ(s.requests[0].cookie, "");
+    EXPECT_EQ(s.requests[1].cookie, "romm_session=s1");
+    EXPECT_FALSE(s.requests[1].post);
+    EXPECT_EQ(s.requests[2].cookie, "romm_session=s1");
+}
+
+TEST(RomMApi, WorksWithoutALoginSession) {
+    for (int i = 0; i < 4; ++i) {
+        SessionServer s;
+        s.login_status = i == 0 ? 404 : i == 1 ? 401 : 200;
+        s.unreachable = i == 2;
+        s.sessions = false;
+        EXPECT_NO_THROW(s.api.log_in());
+        EXPECT_NO_THROW(s.api.get_platforms());
+        s.api.get_platforms();
+        ASSERT_EQ(s.requests.size(), 3u); // one login, not one for each request
+        EXPECT_EQ(s.requests[2].cookie, "");
+    }
+}
+
+TEST(RomMApi, LogsInAgainWhenTheServerDropsTheSession) {
+    SessionServer s;
+    s.api.log_in();
+    s.live = "";
+    s.api.get_platforms(); // answered, because the password goes along
+    s.api.get_platforms();
+    s.api.get_platforms();
+    ASSERT_EQ(s.requests.size(), 5u);
+    EXPECT_EQ(s.requests[2].path, "/api/login");
+    EXPECT_EQ(s.requests[2].cookie, "");
+    EXPECT_EQ(s.requests[3].cookie, "romm_session=s2");
+    EXPECT_EQ(s.requests[4].cookie, "romm_session=s2");
+}
+
+TEST(RomMApi, KeepsTheSessionOverOtherCookies) {
+    std::vector<std::string> cookies;
+    RomMApi api("https://example.invalid", "test", "password",
+                [&](const auto& url, const auto& headers, const auto&) {
+                    auto r = response("[]");
+                    if (url == "https://example.invalid/api/login")
+                        r.headers["set-cookie"] = "romm_session=s1; path=/";
+                    else
+                        r.headers["set-cookie"] = "proxy=changes; path=/";
+                    cookies.push_back(headers.count("Cookie") ? headers.at("Cookie") : "");
+                    return r;
+                });
+    api.log_in();
+    api.get_platforms();
+    api.get_platforms();
+    EXPECT_EQ(cookies, (std::vector<std::string>{"", "romm_session=s1", "romm_session=s1"}));
+}
+
+namespace {
+// Fails the first login or, with `renewal`, the one after the session was lost.
+void fail_login(SessionServer& s, bool renewal, const std::function<void()>& failure) {
+    if (renewal) {
+        s.lose_session();
+        failure();
+        s.api.get_platforms();
+    } else {
+        failure();
+        s.api.log_in();
+    }
+    ASSERT_EQ(s.login_attempts(), 1);
+    s.requests.clear();
+    s.login_status = 200;
+    s.unreachable = false;
+    s.sessions = true;
+}
+} // namespace
+
+TEST(RomMApi, TriesAFailedLoginAgainLater) {
+    for (bool renewal : {false, true})
+        for (int failure = 0; failure < 4; ++failure) {
+            SCOPED_TRACE(std::to_string(failure) + (renewal ? " when renewing" : " at first"));
+            SessionServer s;
+            auto fail = [&] {
+                s.login_status = failure == 0 ? 404 : failure == 1 ? 503 : 200;
+                s.unreachable = failure == 2;
+                s.sessions = failure != 3;
+            };
+            s.api.login_retry = std::chrono::milliseconds(0);
+            fail_login(s, renewal, fail);
+            s.api.get_platforms();
+            s.api.get_platforms();
+            EXPECT_EQ(s.login_attempts(), 1);
+            EXPECT_EQ(s.requests.back().cookie, s.live);
+
+            SessionServer waiting;
+            waiting.login_status = 503;
+            waiting.api.log_in();
+            waiting.api.get_platforms();
+            waiting.api.get_platforms();
+            EXPECT_EQ(waiting.login_attempts(), 1);
+        }
+}
+
+TEST(RomMApi, DoesNotRetryARejectedLogin) {
+    for (bool renewal : {false, true})
+        for (long status : {401L, 403L}) {
+            SCOPED_TRACE(std::to_string(status) + (renewal ? " when renewing" : " at first"));
+            SessionServer s;
+            s.api.login_retry = std::chrono::milliseconds(0);
+            fail_login(s, renewal, [&] { s.login_status = status; });
+            s.api.get_platforms();
+            s.api.get_platforms();
+            EXPECT_EQ(s.login_attempts(), 0);
+        }
+}
+
+TEST(RomMApi, ACancelledLoginIsNotAFailedOne) {
+    SessionServer s;
+    s.during_login = [](const auto&) { throw romm::HttpCancelled("Login cancelled"); };
+    EXPECT_THROW(s.api.log_in(), romm::HttpCancelled);
+
+    SessionServer lost;
+    lost.lose_session();
+    lost.during_login = s.during_login;
+    EXPECT_THROW(lost.api.get_platforms(), romm::HttpCancelled);
+    EXPECT_EQ(lost.requests.size(), 1u); // the login, and nothing with the password after it
+
+    lost.during_login = [](const auto&) {};
+    lost.api.get_platforms(); // logs in without waiting
+    EXPECT_EQ(lost.requests.back().cookie, "romm_session=s2");
+}
+
+TEST(RomMApi, CancellingARequestStopsItsLogin) {
+    SessionServer s;
+    s.lose_session();
+    bool cancelled = false;
+    s.during_login = [&](const romm::HttpOptions& options) {
+        cancelled = true;
+        if (options.cancelled())
+            throw romm::HttpCancelled("Login cancelled");
+    };
+    romm::HttpOptions options;
+    options.cancelled = [&] { return cancelled; };
+    EXPECT_THROW(s.api.content_range(5, "game.iso", {}, options), romm::HttpCancelled);
+    EXPECT_EQ(s.requests.size(), 1u);
 }

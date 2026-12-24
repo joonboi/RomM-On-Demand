@@ -4,6 +4,8 @@
 #include <curl/curl.h>
 #include <limits>
 #include <memory>
+#include <optional>
+#include <sstream>
 #include <utility>
 
 namespace romm {
@@ -51,6 +53,20 @@ std::string normalize_server(std::string server, bool allow_http) {
     return server;
 }
 
+// RomM's session cookie as the response sets it, or nothing if it doesn't. RomM sets it to "null"
+// when it doesn't know the session that came with the request.
+std::optional<std::string> session_cookie(const HttpResponse& response) {
+    static const std::string name = "romm_session=";
+    const auto header = response.headers.find("set-cookie");
+    if (header == response.headers.end())
+        return std::nullopt;
+    std::istringstream cookies(header->second);
+    for (std::string cookie; std::getline(cookies, cookie);)
+        if (cookie.rfind(name, 0) == 0)
+            return cookie.substr(0, cookie.find(';'));
+    return std::nullopt;
+}
+
 } // namespace
 
 RomMApi::RomMApi(std::string server, std::string username, const std::string& password,
@@ -84,8 +100,7 @@ RomMApi::Json RomMApi::get_json(const std::string& endpoint,
     if (cancelled())
         throw HttpCancelled("API request cancelled");
 
-    auto response =
-        transport_ ? transport_(url, headers, options) : http_.get(url, headers, options);
+    auto response = send(url, headers, options);
 
     if (cancelled())
         throw HttpCancelled("API request cancelled");
@@ -112,6 +127,71 @@ void RomMApi::authenticate() const {
 
     if (!platforms.is_array())
         throw HttpProtocolError("Invalid RomM platform response");
+}
+
+void RomMApi::log_in(const std::function<bool()>& is_cancelled) const {
+    HttpOptions options{};
+    options.connect_timeout_ms = 5000;
+    options.transfer_timeout_ms = 10000;
+    options.allow_http = allow_http_;
+    options.post = true;
+    options.cancelled = is_cancelled;
+
+    using Clock = std::chrono::steady_clock;
+    std::string session;
+    bool rejected = false;
+    try {
+        const auto url = server_ + "/api/login";
+        const auto response = transport_ ? transport_(url, {}, options) : http_.get(url, {}, options);
+        if (response.status == 200)
+            session = session_cookie(response).value_or("");
+        // RomM would reject the password again, and it logs every failed login.
+        rejected = response.status == 401 || response.status == 403;
+    } catch (const HttpCancelled&) {
+        std::lock_guard<std::mutex> lock(session_mutex_);
+        login_due_ = Clock::now();
+        throw;
+    } catch (const HttpError&) {
+        // The requests that follow send the password, and report what is wrong.
+    }
+
+    std::lock_guard<std::mutex> lock(session_mutex_);
+    session_ = std::move(session);
+    login_due_.reset();
+    if (session_.empty() && !rejected)
+        login_due_ = Clock::now() + login_retry;
+}
+
+HttpResponse RomMApi::send(const std::string& url, std::map<std::string, std::string> headers,
+                           const HttpOptions& options) const {
+    std::string session;
+    bool renew;
+    {
+        std::lock_guard<std::mutex> lock(session_mutex_);
+        // One request logs in again, the others go on without waiting for it.
+        renew = login_due_ && std::chrono::steady_clock::now() >= *login_due_;
+        if (renew)
+            login_due_.reset();
+        session = session_;
+    }
+    if (renew) {
+        log_in(options.cancelled);
+        std::lock_guard<std::mutex> lock(session_mutex_);
+        session = session_;
+    }
+    if (!session.empty())
+        headers["Cookie"] = session;
+
+    auto response = transport_ ? transport_(url, headers, options) : http_.get(url, headers, options);
+
+    if (!session.empty() && session_cookie(response).value_or(session) != session) {
+        std::lock_guard<std::mutex> lock(session_mutex_);
+        if (session_ == session) {
+            session_.clear();
+            login_due_ = std::chrono::steady_clock::now();
+        }
+    }
+    return response;
 }
 
 RomMApi::Json RomMApi::get_platforms() const {
@@ -210,7 +290,7 @@ HttpResponse RomMApi::content_range(std::uint64_t id, const std::string& filenam
         throw HttpCancelled("Content request cancelled");
 
     const auto url = content_url(id, filename);
-    return transport_ ? transport_(url, headers, options) : http_.get(url, headers, options);
+    return send(url, headers, options);
 }
 
 } // namespace romm
