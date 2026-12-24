@@ -1,6 +1,8 @@
 name: Build Portable Engine SDKs
 
 on:
+  release:
+    types: [published]
   workflow_dispatch:
     inputs:
       engine_tag:
@@ -23,11 +25,12 @@ permissions:
   contents: read
 
 concurrency:
-  group: engine-sdk-${{ inputs.engine_tag }}-${{ inputs.platform }}
+  group: engine-sdk-${{ github.event.release.tag_name || inputs.engine_tag }}-${{ inputs.platform || 'all' }}
   cancel-in-progress: false
 
 jobs:
   resolve:
+    if: github.event_name != 'release' || (startsWith(github.event.release.tag_name, 'v') && github.event.release.prerelease == false && github.event.release.draft == false)
     runs-on: ubuntu-24.04
     outputs:
       commit: ${{ steps.source.outputs.commit }}
@@ -40,7 +43,7 @@ jobs:
       - name: Resolve engine source
         id: source
         env:
-          TAG: ${{ inputs.engine_tag }}
+          TAG: ${{ github.event.release.tag_name || inputs.engine_tag }}
         run: |
           set -euo pipefail
           [[ "$TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]
@@ -50,7 +53,7 @@ jobs:
 
   android:
     needs: resolve
-    if: inputs.platform == 'all' || inputs.platform == 'android'
+    if: github.event_name == 'release' || inputs.platform == 'all' || inputs.platform == 'android'
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v5
@@ -101,7 +104,7 @@ jobs:
 
   ios:
     needs: resolve
-    if: inputs.platform == 'all' || inputs.platform == 'ios'
+    if: github.event_name == 'release' || inputs.platform == 'all' || inputs.platform == 'ios'
     runs-on: macos-15
     steps:
       - uses: actions/checkout@v5
@@ -144,7 +147,7 @@ jobs:
 
   switch:
     needs: resolve
-    if: inputs.platform == 'all' || inputs.platform == 'switch'
+    if: github.event_name == 'release' || inputs.platform == 'all' || inputs.platform == 'switch'
     runs-on: ubuntu-24.04
     container:
       image: devkitpro/devkita64@sha256:1fc388c3a0d34bd2045a6dadcb1020e069d5f876a187fd705de14b4440c00282
