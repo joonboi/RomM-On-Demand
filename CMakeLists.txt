@@ -2,7 +2,7 @@ cmake_minimum_required(VERSION 3.20)
 
 project(
     RomMOnDemand
-    VERSION 1.2.2
+    VERSION 1.2.3
     LANGUAGES C CXX
 )
 
