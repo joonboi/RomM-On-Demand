@@ -58,20 +58,21 @@ struct ResponseState {
     HttpResponse response;
     std::size_t maximum;
     bool failed = false;
+    bool limit_exceeded = false;
 };
 
 std::size_t write_body(char* data, std::size_t size, std::size_t count, void* context) noexcept {
     auto& state = *static_cast<ResponseState*>(context);
 
     if (size && count > std::numeric_limits<std::size_t>::max() / size) {
-        state.failed = true;
+        state.limit_exceeded = true;
         return 0;
     }
 
     const auto bytes = size * count;
 
     if (bytes > state.maximum - state.response.body.size()) {
-        state.failed = true;
+        state.limit_exceeded = true;
         return 0;
     }
 
@@ -290,8 +291,11 @@ HttpResponse HttpClient::get(const std::string& url,
     if (result == CURLE_ABORTED_BY_CALLBACK)
         throw HttpCancelled("HTTP request cancelled");
 
+    if (state.limit_exceeded)
+        throw HttpResponseTooLarge("HTTP response exceeded the configured byte limit");
+
     if (state.failed)
-        throw HttpError("HTTP response exceeded limits or could not be stored");
+        throw HttpError("HTTP response could not be stored");
 
     if (result != CURLE_OK)
         throw HttpError(curl_easy_strerror(result));
